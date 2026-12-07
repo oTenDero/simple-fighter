@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>2D 橫向對戰連線測試</title>
+  <style>
+    body { background: #1a1a1a; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; margin-top: 20px; }
+    canvas { background: #2c3e50; border: 3px solid #ecf0f1; border-radius: 4px; }
+    .info { margin: 10px 0; font-size: 15px; }
+    #ping { color: #2ecc71; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div class="info">
+    操作：<b>A / D</b> 左右移動 ｜ <b>W</b> 跳躍 ｜ <b>J</b> 揮拳攻擊 ｜ 延遲：<span id="ping">--</span> ms
+  </div>
+  <canvas id="game" width="800" height="400"></canvas>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const pingEl = document.getElementById('ping');
+
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${location.host}`);
+
+    let myId = null;
+    let serverPlayers = {};
+    let renderPlayers = {};
+    const inputs = { left: false, right: false, up: false, attack: false };
+
+    ws.onmessage = (e) => {
+      const data = JSON.parse(e.data);
+      if (data.type === 'init') myId = data.id;
+      if (data.type === 'full') alert('房間已滿（最多 4 人）！');
+      if (data.type === 'state') serverPlayers = data.players;
+      if (data.type === 'pong') {
+        pingEl.textContent = Date.now() - data.time;
+      }
+    };
+
+    setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping', time: Date.now() }));
+      }
+    }, 1000);
+
+    function updateKey(code, isDown) {
+      let changed = false;
+      if (code === 'KeyA' || code === 'ArrowLeft') { if (inputs.left !== isDown) { inputs.left = isDown; changed = true; } }
+      if (code === 'KeyD' || code === 'ArrowRight') { if (inputs.right !== isDown) { inputs.right = isDown; changed = true; } }
+      if (code === 'KeyW' || code === 'ArrowUp' || code === 'Space') { if (inputs.up !== isDown) { inputs.up = isDown; changed = true; } }
+      if (code === 'KeyJ' || code === 'KeyZ') { if (inputs.attack !== isDown) { inputs.attack = isDown; changed = true; } }
+
+      if (changed && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', inputs }));
+      }
+    }
+    window.addEventListener('keydown', (e) => updateKey(e.code, true));
+    window.addEventListener('keyup', (e) => updateKey(e.code, false));
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#34495e';
+      ctx.fillRect(0, 330, 800, 70);
+
+      for (const id in serverPlayers) {
+        const sp = serverPlayers[id];
+        if (!renderPlayers[id]) renderPlayers[id] = { ...sp };
+        const rp = renderPlayers[id];
+
+        rp.x += (sp.x - rp.x) * 0.4;
+        rp.y += (sp.y - rp.y) * 0.4;
+        rp.hp = sp.hp;
+        rp.facing = sp.facing;
+        rp.attackTimer = sp.attackTimer;
+
+        if (rp.hp <= 0) continue;
+
+        ctx.fillStyle = sp.color;
+        ctx.fillRect(rp.x, rp.y, 40, 60);
+
+        ctx.fillStyle = '#fff';
+        const eyeX = rp.facing === 1 ? rp.x + 26 : rp.x + 6;
+        ctx.fillRect(eyeX, rp.y + 12, 8, 8);
+
+        if (rp.attackTimer > 0) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+          const hitX = rp.facing === 1 ? rp.x + 40 : rp.x - 45;
+          ctx.fillRect(hitX, rp.y + 10, 45, 40);
+        }
+
+        ctx.fillStyle = '#000';
+        ctx.fillRect(rp.x - 5, rp.y - 18, 50, 8);
+        ctx.fillStyle = '#2ecc71';
+        ctx.fillRect(rp.x - 5, rp.y - 18, (rp.hp / 100) * 50, 8);
+
+        ctx.fillStyle = '#fff';
+        ctx.font = '12px sans-serif';
+        ctx.fillText(id === myId ? 'YOU' : id, rp.x + 5, rp.y - 24);
+      }
+
+      for (const id in renderPlayers) {
+        if (!serverPlayers[id]) delete renderPlayers[id];
+      }
+
+      requestAnimationFrame(render);
+    }
+    render();
+  </script>
+</body>
+</html>
