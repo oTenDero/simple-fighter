@@ -1,6 +1,7 @@
 {
-  "name": "simple-fighter",
-  "version": "1.0.0",
+  "name": "simple-fighter-v2",
+  "version": "2.0.0",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
