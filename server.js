@@ -9,566 +9,740 @@ app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-// 遊戲場地與物理常數
-const WIDTH = 1000, HEIGHT = 500, GROUND_Y = 430;
-const PLAYER_W = 42, PLAYER_H = 68;
-const GRAVITY = 0.85, JUMP_FORCE = -15.5;
+const PORT = process.env.PORT || 3000;
 const TICK_RATE = 30;
+const W = 1200, H = 650, GROUND_Y = 560;
+const MAX_FIGHTERS = 4;
 
-// 5 位角色基礎數值設定
+// 角色設定
 const CHARS = {
-  miku:    { name: '初音未來', maxHp: 100, speed: 6.5, dashCd: 36, color: '#39c5bb', s1Cost: 25, s2Cost: 60 },
-  yumeko:  { name: '蛇喰夢子', maxHp: 95,  speed: 6.3, dashCd: 36, color: '#e53935', s1Cost: 25, s2Cost: 60 },
-  remilia: { name: '蕾米莉亞', maxHp: 95,  speed: 7.4, dashCd: 30, color: '#d81b60', s1Cost: 25, s2Cost: 60 },
-  sans:    { name: 'Sans',     maxHp: 80,  speed: 6.8, dashCd: 20, color: '#4fc3f7', s1Cost: 25, s2Cost: 60 },
-  tanjiro: { name: '竈門炭治郎', maxHp: 115, speed: 6.4, dashCd: 38, color: '#2e7d32', s1Cost: 25, s2Cost: 60 }
+  miku: { name: '初音未來', color: '#39c5bb', maxHp: 110, speed: 7.5, jump: -16.5, s1Name: '音波砲', s2Name: '蔥劍突進', ultName: '世界第一音符雨' },
+  yumeko: { name: '蛇喰夢子', color: '#d9264a', maxHp: 105, speed: 7.2, jump: -16, s1Name: '紅心飛牌', s2Name: '瘋狂輪盤', ultName: '賭上一切骰陣' },
+  remilia: { name: '蕾米莉亞', color: '#a8325e', maxHp: 115, speed: 8.0, jump: -17, s1Name: '神槍岡格尼爾', s2Name: '蝙蝠吸血閃', ultName: '紅霧異變' },
+  sans: { name: '審判者', color: '#58b4ff', maxHp: 90, speed: 7.8, jump: -16, s1Name: '地刺骨陣', s2Name: '重力摔砸', ultName: '龍骨雷射齊射' },
+  samurai: { name: '雷電劍豪', color: '#f5b041', maxHp: 120, speed: 8.2, jump: -16.5, s1Name: '疾風斬', s2Name: '居合瞬步', ultName: '天雷一閃' }
 };
 
-let gameState = 'LOBBY'; // LOBBY | PLAYING | PAUSED | ROUND_OVER
-let pausedBy = '';
-let roundTimer = 99;
-let tickCounter = 0;
-let winnerTeam = null;
-
-const players = {};
-let projectiles = [];
-let effects = []; // 單幀廣播特效（傷害數字、震動、音效觸發）
-
-function broadcast(data) {
-  const str = JSON.stringify(data);
-  wss.clients.forEach((c) => {
-    if (c.readyState === WebSocket.OPEN) c.send(str);
-  });
-}
-
-function addEffect(fx) {
-  effects.push(fx);
-}
-
-function resetMatch() {
-  projectiles = [];
-  roundTimer = 99;
-  tickCounter = 0;
-  winnerTeam = null;
-  let leftCount = 0, rightCount = 0;
-
-  for (const id in players) {
-    const p = players[id];
-    const spec = CHARS[p.char] || CHARS.miku;
-    p.maxHp = spec.maxHp;
-    p.hp = spec.maxHp;
-    p.mp = 30; // 開局給 30 氣
-    p.vx = 0;
-    p.vy = 0;
-    p.jumpsLeft = 2;
-    p.attackTimer = 0;
-    p.attackCd = 0;
-    p.dashTimer = 0;
-    p.dashCd = 0;
-    p.invulnTimer = 0;
-    p.hitstunTimer = 0;
-    p.guardTimer = 0;
-    p.s1Cd = 0;
-    p.s2Cd = 0;
-    p.combo = 0;
-    p.comboTimer = 0;
-    p.state = 'idle';
-
-    if (p.team === 'left') {
-      p.x = 180 + leftCount * 70;
-      p.facing = 1;
-      leftCount++;
-    } else {
-      p.x = WIDTH - 220 - rightCount * 70;
-      p.facing = -1;
-      rightCount++;
-    }
-    p.y = GROUND_Y - PLAYER_H;
+// 地圖設定
+const MAPS = {
+  taiwan: {
+    name: '🇹🇼 台灣馬路',
+    gravity: 0.9,
+    platforms: [{ x: 180, y: 420, w: 220, h: 16 }, { x: 800, y: 420, w: 220, h: 16 }, { x: 480, y: 310, w: 240, h: 16 }]
+  },
+  nightmarket: {
+    name: '🏮 台灣夜市',
+    gravity: 0.9,
+    platforms: [{ x: 120, y: 430, w: 240, h: 16 }, { x: 480, y: 360, w: 240, h: 16 }, { x: 840, y: 430, w: 240, h: 16 }]
+  },
+  void: {
+    name: '🌌 崩壞異次元',
+    gravity: 0.52,
+    platforms: [{ x: 220, y: 410, w: 200, h: 16 }, { x: 780, y: 410, w: 200, h: 16 }, { x: 500, y: 260, w: 200, h: 16 }],
+    portals: [{ x: 130, y: 490, toX: 1070, toY: 200 }, { x: 1070, y: 490, toX: 130, toY: 200 }]
+  },
+  dojo: {
+    name: '🥋 經典道場',
+    gravity: 0.9,
+    platforms: [{ x: 250, y: 420, w: 220, h: 16 }, { x: 730, y: 420, w: 220, h: 16 }]
   }
-  gameState = 'PLAYING';
-  addEffect({ type: 'sound', name: 'start' });
+};
+
+// 遊戲全域狀態
+let tick = 0;
+let gameState = 'lobby'; // lobby, playing, paused, ended
+let currentMap = 'taiwan';
+let matchTimer = 120 * TICK_RATE;
+let suddenDeath = false;
+let winnerText = '';
+
+const clients = new Map(); // ws -> { id, baseName, role, fighterId, lastCheer }
+const fighters = new Map(); // id -> Fighter
+let projectiles = [];
+let hazards = []; // 機車、貨車、人孔蓋、臭豆腐毒霧
+let items = [];
+let tickEvents = []; // 單幀特效通知客戶端
+
+let trafficLight = 'green'; // green, yellow, red
+let trafficTimer = 0;
+let nextId = 1;
+
+function createFighter({ id, baseName, charId = 'miku', isAI = false, ownerWs = null }) {
+  const c = CHARS[charId] || CHARS.miku;
+  const idx = fighters.size;
+  const spawnX = [220, 980, 450, 750][idx % 4];
+  return {
+    id,
+    baseName,
+    name: isAI ? `[AI] ${baseName}` : baseName,
+    charId: CHARS[charId] ? charId : 'miku',
+    isAI,
+    ownerWs,
+    x: spawnX, y: 300, vx: 0, vy: 0,
+    w: 44, h: 74,
+    facing: idx % 2 === 0 ? 1 : -1,
+    hp: c.maxHp, maxHp: c.maxHp, sp: 30,
+    onGround: false,
+    state: 'idle', // idle, move, attack, block, dodge, hitstun, ko
+    animTimer: 0,
+    comboStep: 0,
+    comboWindow: 0,
+    comboCount: 0,
+    comboDisplayTimer: 0,
+    blockStartTick: -999,
+    invuln: 0,
+    hitstun: 0,
+    cd: { light: 0, heavy: 0, s1: 0, s2: 0, ult: 0, dodge: 0, portal: 0 },
+    buffs: { star: 0, slow: 0 },
+    input: { left: false, right: false, jump: false, block: false },
+    aiMem: { actionTimer: 0, strafeDir: 1 },
+    kills: 0
+  };
 }
 
-function applyDamage(attacker, target, dmg, knockX, knockY, label = '') {
-  if (!target || target.hp <= 0 || target.invulnTimer > 0) return false;
-  if (attacker && attacker.team === target.team) return false;
+function resetMatch(startImmediately = false) {
+  projectiles = [];
+  hazards = [];
+  items = [];
+  matchTimer = 120 * TICK_RATE;
+  suddenDeath = false;
+  winnerText = '';
+  let i = 0;
+  for (const f of fighters.values()) {
+    const c = CHARS[f.charId];
+    f.x = [220, 980, 450, 750][i % 4];
+    f.y = 300; f.vx = 0; f.vy = 0;
+    f.facing = i % 2 === 0 ? 1 : -1;
+    f.hp = c.maxHp; f.maxHp = c.maxHp; f.sp = 30;
+    f.state = 'idle'; f.invuln = 30; f.hitstun = 0;
+    f.comboStep = 0; f.comboCount = 0;
+    f.cd = { light: 0, heavy: 0, s1: 0, s2: 0, ult: 0, dodge: 0, portal: 0 };
+    f.buffs = { star: 0, slow: 0 };
+    i++;
+  }
+  gameState = startImmediately ? 'playing' : 'lobby';
+}
 
-  // 檢查防禦與精準彈反 (Parry: 按下防禦前 6 幀內受擊)
-  const isFacingAttacker = attacker ? (target.facing === (attacker.x > target.x ? 1 : -1)) : true;
-  if (target.inputs.guard && isFacingAttacker && target.hitstunTimer <= 0) {
-    if (target.guardTimer <= 6) {
-      // PARRY 成功！
-      target.mp = Math.min(100, target.mp + 20);
-      target.invulnTimer = 10;
-      addEffect({ type: 'text', x: target.x + 20, y: target.y - 10, text: 'PARRY!', color: '#ffd740' });
-      addEffect({ type: 'sound', name: 'parry' });
+function addEvent(type, data) {
+  tickEvents.push({ type, ...data });
+}
+
+function applyDamage(attacker, target, rawDmg, kbX, kbY, guardBreak = false) {
+  if (target.state === 'ko' || target.invuln > 0) return false;
+  if (target.buffs.star > 0) {
+    addEvent('text', { x: target.x, y: target.y - 20, text: '無敵!', color: '#ffe066' });
+    return false;
+  }
+
+  const dmgMult = (suddenDeath ? 2 : 1) * (attacker && attacker.hp <= attacker.maxHp * 0.3 ? 1.25 : 1);
+  let dmg = Math.round(rawDmg * dmgMult);
+
+  // 檢查防禦與精準彈反 (Perfect Parry)
+  if (target.state === 'block' && !guardBreak) {
+    if (tick - target.blockStartTick <= 6) { // 200ms 內彈反
+      target.sp = Math.min(100, target.sp + 25);
+      addEvent('parry', { x: target.x + target.w / 2, y: target.y + target.h / 2 });
+      addEvent('text', { x: target.x, y: target.y - 25, text: '彈反 PARRY!', color: '#00f5d4' });
+      if (attacker) {
+        attacker.hitstun = 25;
+        attacker.state = 'hitstun';
+        attacker.vx = -Math.sign(kbX || attacker.facing) * 8;
+      }
       return false;
     } else {
-      // 一般防禦：減傷 80%
-      const chip = Math.max(1, Math.round(dmg * 0.2));
-      target.hp = Math.max(0, target.hp - chip);
-      target.vx = knockX * 0.35;
-      target.mp = Math.min(100, target.mp + 5);
-      addEffect({ type: 'text', x: target.x + 20, y: target.y - 10, text: `BLOCK -${chip}`, color: '#90caf9' });
-      addEffect({ type: 'sound', name: 'block' });
+      dmg = Math.max(1, Math.round(dmg * 0.25));
+      target.vx += (kbX || 0) * 0.3;
+      target.hp = Math.max(0, target.hp - dmg);
+      addEvent('text', { x: target.x, y: target.y - 10, text: `格擋 -${dmg}`, color: '#90e0ef' });
       return true;
     }
   }
 
-  // 正常命中
   target.hp = Math.max(0, target.hp - dmg);
-  target.vx = knockX;
-  target.vy = knockY;
-  target.hitstunTimer = 10;
-  target.mp = Math.min(100, target.mp + 8);
+  target.vx = kbX;
+  target.vy = kbY;
+  target.hitstun = guardBreak ? 22 : 13;
+  target.state = 'hitstun';
+  target.sp = Math.min(100, target.sp + 8);
 
-  if (attacker) {
-    attacker.mp = Math.min(100, attacker.mp + 10);
-    attacker.combo++;
-    attacker.comboTimer = 75;
+  if (attacker && attacker.id !== target.id) {
+    attacker.sp = Math.min(100, attacker.sp + 10);
+    attacker.comboCount++;
+    attacker.comboDisplayTimer = 60;
   }
 
-  addEffect({
-    type: 'hit',
-    x: target.x + PLAYER_W / 2,
-    y: target.y + PLAYER_H / 2,
-    color: attacker ? CHARS[attacker.char].color : '#ffffff',
-    shake: dmg >= 20 ? 12 : 5
-  });
-  addEffect({
-    type: 'text',
-    x: target.x + 20,
-    y: target.y - 10,
-    text: label ? `${label} -${dmg}` : `-${dmg}`,
-    color: dmg >= 20 ? '#ffeb3b' : '#ff5252'
-  });
-  addEffect({ type: 'sound', name: dmg >= 20 ? 'heavy' : 'hit' });
+  addEvent('hit', { x: target.x + target.w / 2, y: target.y + target.h / 2, dmg, heavy: dmg >= 15 });
+  addEvent('text', { x: target.x + 10, y: target.y - 10, text: `-${dmg}`, color: dmg >= 18 ? '#ff4d6d' : '#ffffff' });
 
   if (target.hp <= 0) {
-    addEffect({ type: 'sound', name: 'ko' });
+    target.state = 'ko';
+    if (attacker && attacker.id !== target.id) attacker.kills++;
+    addEvent('ko', { x: target.x, y: target.y, name: target.name });
   }
   return true;
 }
 
-wss.on('connection', (ws) => {
-  if (Object.keys(players).length >= 4) {
-    ws.send(JSON.stringify({ type: 'full' }));
-    ws.close();
+function performAction(f, action) {
+  if (gameState !== 'playing' || f.state === 'ko' || f.hitstun > 0) return;
+
+  if (action === 'dodge' && f.cd.dodge <= 0) {
+    f.cd.dodge = 28;
+    f.invuln = 12;
+    f.state = 'dodge';
+    f.animTimer = 12;
+    f.vx = f.facing * 15;
+    addEvent('afterimage', { x: f.x, y: f.y, color: CHARS[f.charId].color });
     return;
   }
 
-  const id = Math.random().toString(36).substring(2, 7);
-  const existing = Object.values(players);
-  const leftCnt = existing.filter(p => p.team === 'left').length;
-  const rightCnt = existing.filter(p => p.team === 'right').length;
-
-  players[id] = {
-    id,
-    joined: false,
-    name: `玩家_${id.slice(0, 3)}`,
-    char: 'miku',
-    team: leftCnt <= rightCnt ? 'left' : 'right',
-    x: 200, y: GROUND_Y - PLAYER_H, vx: 0, vy: 0,
-    hp: 100, maxHp: 100, mp: 30, facing: 1,
-    jumpsLeft: 2, prevUp: false,
-    attackTimer: 0, attackCd: 0,
-    dashTimer: 0, dashCd: 0,
-    invulnTimer: 0, hitstunTimer: 0, guardTimer: 0,
-    s1Cd: 0, s2Cd: 0,
-    combo: 0, comboTimer: 0,
-    state: 'idle',
-    inputs: { left: false, right: false, up: false, attack: false, guard: false, dash: false, s1: false, s2: false }
-  };
-
-  ws.send(JSON.stringify({ type: 'init', id, chars: CHARS }));
-
-  ws.on('message', (msg) => {
-    try {
-      const data = JSON.parse(msg);
-      const p = players[id];
-      if (!p) return;
-
-      if (data.type === 'join') {
-        p.name = (data.name || '').trim().slice(0, 12) || p.name;
-        p.char = CHARS[data.char] ? data.char : 'miku';
-        p.team = data.team === 'right' ? 'right' : 'left';
-        p.joined = true;
-      } else if (data.type === 'updateLobby' && gameState === 'LOBBY') {
-        if (CHARS[data.char]) p.char = data.char;
-        if (data.team === 'left' || data.team === 'right') p.team = data.team;
-        if (data.name) p.name = data.name.trim().slice(0, 12);
-      } else if (data.type === 'startMatch' && (gameState === 'LOBBY' || gameState === 'ROUND_OVER')) {
-        const joinedPlayers = Object.values(players).filter(pl => pl.joined);
-        if (joinedPlayers.length >= 1) resetMatch();
-      } else if (data.type === 'togglePause') {
-        if (gameState === 'PLAYING') {
-          gameState = 'PAUSED';
-          pausedBy = p.name;
-        } else if (gameState === 'PAUSED') {
-          gameState = 'PLAYING';
-          pausedBy = '';
-        }
-      } else if (data.type === 'backToLobby') {
-        gameState = 'LOBBY';
-        projectiles = [];
-        pausedBy = '';
-      } else if (data.type === 'input') {
-        p.inputs = data.inputs;
-      } else if (data.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong', time: data.time }));
-      }
-    } catch (e) {}
-  });
-
-  ws.on('close', () => {
-    delete players[id];
-    if (Object.keys(players).length === 0) {
-      gameState = 'LOBBY';
-      projectiles = [];
+  if (action === 'light' && f.cd.light <= 0) {
+    // 空中下劈
+    if (!f.onGround) {
+      f.cd.light = 16;
+      f.state = 'attack'; f.animTimer = 12;
+      f.vy = Math.max(f.vy, 9);
+      meleeHit(f, 75, 11, f.facing * 6, -5, false, '空斬');
+      return;
     }
-  });
-});
+    // 3段連擊
+    f.comboStep = f.comboWindow > 0 ? (f.comboStep % 3) + 1 : 1;
+    f.comboWindow = 22;
+    f.cd.light = f.comboStep === 3 ? 20 : 9;
+    f.state = 'attack';
+    f.animTimer = f.comboStep === 3 ? 14 : 8;
+    f.vx = f.facing * (f.comboStep === 3 ? 9 : 4);
+    const dmg = f.comboStep === 3 ? 13 : 6 + f.comboStep;
+    const kbY = f.comboStep === 3 ? -12 : -3;
+    meleeHit(f, 68 + f.comboStep * 8, dmg, f.facing * (4 + f.comboStep * 2.5), kbY, false, `${f.comboStep}段`);
+    return;
+  }
 
-// 主遊戲邏輯迴圈 (30Hz)
-setInterval(() => {
-  effects = [];
+  if (action === 'heavy' && f.cd.heavy <= 0) {
+    f.cd.heavy = 32;
+    f.state = 'attack'; f.animTimer = 16;
+    f.vx = f.facing * 7;
+    meleeHit(f, 88, 17, f.facing * 13, -9, true, '破防重擊!');
+    return;
+  }
 
-  if (gameState === 'PLAYING') {
-    tickCounter++;
-    if (tickCounter % TICK_RATE === 0 && roundTimer > 0) {
-      roundTimer--;
+  if (action === 's1' && f.cd.s1 <= 0 && f.sp >= 20) {
+    f.sp -= 20; f.cd.s1 = 38; f.state = 'attack'; f.animTimer = 12;
+    const cx = f.x + f.w / 2 + f.facing * 25, cy = f.y + f.h / 2;
+    if (f.charId === 'miku') {
+      projectiles.push({ x: cx, y: cy, vx: f.facing * 14, vy: 0, r: 18, dmg: 14, ownerId: f.id, color: '#39c5bb', life: 60, pierce: false });
+    } else if (f.charId === 'yumeko') {
+      [-2, 0, 2].forEach(vy => projectiles.push({ x: cx, y: cy, vx: f.facing * 13, vy, r: 10, dmg: 7, ownerId: f.id, color: '#ff4d6d', life: 50, pierce: false }));
+    } else if (f.charId === 'remilia') {
+      projectiles.push({ x: cx, y: cy, vx: f.facing * 20, vy: 0, r: 14, dmg: 16, ownerId: f.id, color: '#ff0a54', life: 45, pierce: true });
+    } else if (f.charId === 'sans') {
+      for (let i = 1; i <= 3; i++) {
+        projectiles.push({ x: f.x + f.facing * (70 * i), y: GROUND_Y - 15, vx: 0, vy: -8, r: 16, dmg: 12, ownerId: f.id, color: '#e0fbfc', life: 22, pierce: true });
+      }
+    } else {
+      projectiles.push({ x: cx, y: cy, vx: f.facing * 15, vy: 0, r: 22, dmg: 15, ownerId: f.id, color: '#ffd166', life: 45, pierce: true });
     }
+    return;
+  }
 
-    const activePlayers = Object.values(players).filter(p => p.joined);
-
-    // 更新玩家狀態
-    for (const p of activePlayers) {
-      const spec = CHARS[p.char] || CHARS.miku;
-
-      // 冷卻遞減
-      if (p.attackTimer > 0) p.attackTimer--;
-      if (p.attackCd > 0) p.attackCd--;
-      if (p.dashTimer > 0) p.dashTimer--;
-      if (p.dashCd > 0) p.dashCd--;
-      if (p.invulnTimer > 0) p.invulnTimer--;
-      if (p.hitstunTimer > 0) p.hitstunTimer--;
-      if (p.s1Cd > 0) p.s1Cd--;
-      if (p.s2Cd > 0) p.s2Cd--;
-      if (p.comboTimer > 0) {
-        p.comboTimer--;
-        if (p.comboTimer === 0) p.combo = 0;
-      }
-
-      // 自然回氣
-      if (p.hp > 0 && tickCounter % 6 === 0) {
-        p.mp = Math.min(100, p.mp + 1);
-      }
-
-      if (p.hp <= 0) {
-        p.state = 'ko';
-        p.vy += GRAVITY;
-        p.y = Math.min(GROUND_Y - PLAYER_H, p.y + p.vy);
-        continue;
-      }
-
-      const onGround = p.y >= GROUND_Y - PLAYER_H;
-      if (onGround) p.jumpsLeft = 2;
-
-      // 硬直中無法主動操作
-      if (p.hitstunTimer > 0) {
-        p.state = 'hurt';
-        p.vx *= 0.85;
-      } else if (p.dashTimer > 0) {
-        p.state = 'dash';
+  if (action === 's2' && f.cd.s2 <= 0 && f.sp >= 30) {
+    f.sp -= 30; f.cd.s2 = 65; f.state = 'attack'; f.animTimer = 15;
+    if (f.charId === 'miku') {
+      f.vx = f.facing * 18; f.invuln = 8;
+      meleeHit(f, 110, 16, f.facing * 10, -8, false, '蔥劍突進');
+    } else if (f.charId === 'yumeko') {
+      const roll = Math.random();
+      if (roll > 0.35) {
+        f.sp = Math.min(100, f.sp + 35);
+        meleeHit(f, 150, 22, f.facing * 12, -10, true, '大吉! 暴擊!');
       } else {
-        // 防禦判定
-        if (p.inputs.guard && onGround) {
-          p.guardTimer++;
-          p.vx *= 0.5;
-          p.state = 'guard';
-        } else {
-          p.guardTimer = 0;
-          // 左右移動
-          p.vx = 0;
-          if (p.inputs.left) { p.vx = -spec.speed; p.facing = -1; }
-          if (p.inputs.right) { p.vx = spec.speed; p.facing = 1; }
-          p.state = p.vx !== 0 ? 'run' : 'idle';
+        f.hp = Math.max(1, f.hp - 8);
+        f.sp = 100;
+        addEvent('text', { x: f.x, y: f.y - 25, text: '凶! 扣血換滿氣!', color: '#ff4d6d' });
+      }
+    } else if (f.charId === 'remilia') {
+      f.x = Math.max(40, Math.min(W - 80, f.x + f.facing * 180));
+      f.invuln = 10;
+      if (meleeHit(f, 90, 14, f.facing * 6, -6, false, '吸血!')) {
+        f.hp = Math.min(f.maxHp, f.hp + 12);
+      }
+    } else if (f.charId === 'sans') {
+      for (const other of fighters.values()) {
+        if (other.id !== f.id && other.state !== 'ko' && Math.hypot(other.x - f.x, other.y - f.y) < 320) {
+          other.vy = -16;
+          setTimeout(() => { if (other.state !== 'ko') { other.vy = 22; applyDamage(f, other, 14, 0, 10, true); } }, 280);
+          addEvent('text', { x: other.x, y: other.y - 20, text: '重力操控!', color: '#58b4ff' });
+        }
+      }
+    } else {
+      f.x = Math.max(40, Math.min(W - 80, f.x + f.facing * 160));
+      f.invuln = 10;
+      meleeHit(f, 120, 18, f.facing * 12, -7, true, '居合一閃');
+    }
+    return;
+  }
 
-          // 二段跳躍（偵測剛按下）
-          if (p.inputs.up && !p.prevUp && p.jumpsLeft > 0) {
-            p.vy = JUMP_FORCE;
-            p.jumpsLeft--;
-            addEffect({ type: 'sound', name: 'jump' });
-          }
-
-          // 閃避衝刺 (L / Shift)
-          if (p.inputs.dash && p.dashCd === 0) {
-            p.dashTimer = 8;
-            p.invulnTimer = 10; // 無敵幀
-            p.dashCd = spec.dashCd;
-            p.vx = p.facing * 18;
-            p.vy = 0;
-            p.state = 'dash';
-            addEffect({ type: 'sound', name: 'dash' });
-          }
-
-          // 普攻 (J)
-          if (p.inputs.attack && p.attackCd === 0) {
-            p.attackTimer = 8;
-            p.attackCd = p.char === 'remilia' ? 12 : 15;
-            p.state = 'attack';
-            addEffect({ type: 'sound', name: 'swing' });
-
-            if (p.char === 'yumeko') {
-              // 夢子普攻：快速飛牌
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'card',
-                x: p.x + (p.facing === 1 ? PLAYER_W : -20), y: p.y + 22,
-                vx: p.facing * 16, vy: 0, w: 22, h: 12, dmg: 8, life: 28,
-                color: '#ff1744', pierce: false, knockX: p.facing * 6, knockY: -3
-              });
-            } else if (p.char === 'sans') {
-              // Sans 普攻：前方地刺骨頭
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'bone_spike',
-                x: p.x + (p.facing === 1 ? PLAYER_W + 15 : -55), y: GROUND_Y - 58,
-                vx: 0, vy: 0, w: 40, h: 58, dmg: 10, life: 10,
-                color: '#ffffff', pierce: true, hitIds: [], knockX: p.facing * 5, knockY: -7
-              });
-            } else {
-              // 近戰判定 (初音/蕾米/炭治郎)
-              const range = p.char === 'tanjiro' ? 68 : 54;
-              const dmg = p.char === 'tanjiro' ? 12 : 10;
-              const hitX = p.facing === 1 ? p.x + PLAYER_W - 5 : p.x - range + 5;
-              for (const t of activePlayers) {
-                if (t.id === p.id || t.team === p.team) continue;
-                if (hitX < t.x + PLAYER_W && hitX + range > t.x &&
-                    p.y - 5 < t.y + PLAYER_H && p.y + PLAYER_H > t.y) {
-                  applyDamage(p, t, dmg, p.facing * 8, -5);
-                }
-              }
-            }
-          }
-
-          // 技能 1 (U) - 消耗 25 MP
-          if (p.inputs.s1 && p.s1Cd === 0 && p.mp >= spec.s1Cost) {
-            p.mp -= spec.s1Cost;
-            p.s1Cd = 30;
-            p.attackTimer = 12;
-            p.state = 'skill';
-            addEffect({ type: 'sound', name: 'skill' });
-
-            if (p.char === 'miku') {
-              // 初音：三連擴散音符波
-              [-2.2, 0, 2.2].forEach(vy => {
-                projectiles.push({
-                  ownerId: p.id, team: p.team, kind: 'note',
-                  x: p.x + (p.facing === 1 ? PLAYER_W : -20), y: p.y + 24,
-                  vx: p.facing * 13, vy, w: 22, h: 22, dmg: 9, life: 45,
-                  color: '#00e5ff', pierce: false, knockX: p.facing * 7, knockY: -4
-                });
-              });
-            } else if (p.char === 'yumeko') {
-              // 夢子：命運骰子 (隨機 1~6 點，最高 30 傷！)
-              const roll = Math.floor(Math.random() * 6) + 1;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'dice', roll,
-                x: p.x + (p.facing === 1 ? PLAYER_W : -26), y: p.y + 18,
-                vx: p.facing * 12, vy: -4, gravity: 0.25, w: 28, h: 28,
-                dmg: roll * 5, life: 55, color: '#ffffff', pierce: false,
-                knockX: p.facing * (5 + roll * 2), knockY: -7, label: `🎲${roll}點!`
-              });
-            } else if (p.char === 'remilia') {
-              // 蕾米：血蝠無敵突襲
-              p.dashTimer = 12;
-              p.invulnTimer = 14;
-              p.vx = p.facing * 20;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'bat_rush',
-                x: p.x, y: p.y + 10, vx: p.facing * 20, vy: 0,
-                w: 58, h: 50, dmg: 16, life: 12, color: '#ff1744',
-                pierce: true, hitIds: [], knockX: p.facing * 12, knockY: -7
-              });
-            } else if (p.char === 'sans') {
-              // Sans：藍骨重力波
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'blue_bone',
-                x: p.x + (p.facing === 1 ? PLAYER_W : -24), y: p.y + 16,
-                vx: p.facing * 14, vy: 0, w: 24, h: 42, dmg: 14, life: 45,
-                color: '#00b0ff', pierce: false, knockX: p.facing * 4, knockY: 12, label: 'BLUE!'
-              });
-            } else if (p.char === 'tanjiro') {
-              // 炭治郎：水之呼吸・水車
-              p.vx = p.facing * 14;
-              p.vy = -6;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'water_wheel',
-                x: p.x + (p.facing === 1 ? 10 : -30), y: p.y,
-                vx: p.facing * 14, vy: 0, w: 66, h: 66, dmg: 18, life: 16,
-                color: '#29b6f6', pierce: true, hitIds: [], knockX: p.facing * 12, knockY: -9
-              });
-            }
-          }
-
-          // 必殺技 (I) - 消耗 60 MP
-          if (p.inputs.s2 && p.s2Cd === 0 && p.mp >= spec.s2Cost) {
-            p.mp -= spec.s2Cost;
-            p.s2Cd = 60;
-            p.attackTimer = 18;
-            p.invulnTimer = 12;
-            p.state = 'ult';
-            addEffect({ type: 'sound', name: 'ult' });
-            addEffect({ type: 'ult_flash', x: p.x + 20, y: p.y + 30, color: spec.color, name: spec.name });
-
-            if (p.char === 'miku') {
-              // 初音：貫穿全場聲波光束
-              const bx = p.facing === 1 ? p.x + PLAYER_W : 0;
-              const bw = p.facing === 1 ? WIDTH - bx : p.x;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'miku_beam',
-                x: bx, y: p.y + 8, vx: 0, vy: 0, w: bw, h: 52,
-                dmg: 28, life: 18, color: '#00e5ff', pierce: true, hitIds: [],
-                knockX: p.facing * 18, knockY: -10, label: 'SONIC DIVA!'
-              });
-            } else if (p.char === 'yumeko') {
-              // 夢子：狂賭之淵 7 連扇形必殺牌
-              for (let i = -3; i <= 3; i++) {
-                projectiles.push({
-                  ownerId: p.id, team: p.team, kind: 'ult_card',
-                  x: p.x + (p.facing === 1 ? PLAYER_W : -20), y: p.y + 20,
-                  vx: p.facing * 17, vy: i * 1.8, w: 26, h: 16, dmg: 12, life: 45,
-                  color: '#d50000', pierce: false, knockX: p.facing * 10, knockY: -6, label: 'ALL-IN!'
-                });
-              }
-            } else if (p.char === 'remilia') {
-              // 蕾米：神槍「岡格尼爾」
-              p.vy = -8;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'gungnir',
-                x: p.x + (p.facing === 1 ? PLAYER_W : -110), y: p.y + 12,
-                vx: p.facing * 26, vy: 0, w: 120, h: 28, dmg: 32, life: 40,
-                color: '#ff1744', pierce: true, hitIds: [],
-                knockX: p.facing * 22, knockY: -11, label: 'GUNGNIR!'
-              });
-            } else if (p.char === 'sans') {
-              // Sans：Gaster Blaster 巨型雷射
-              const bx = p.facing === 1 ? p.x + PLAYER_W + 30 : 0;
-              const bw = p.facing === 1 ? WIDTH - bx : Math.max(0, p.x - 30);
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'gaster_beam',
-                x: bx, y: p.y + 4, vx: 0, vy: 0, w: bw, h: 60,
-                dmg: 30, life: 22, color: '#e1f5fe', pierce: true, hitIds: [],
-                knockX: p.facing * 16, knockY: -9, label: 'BAD TIME!'
-              });
-            } else if (p.char === 'tanjiro') {
-              // 炭治郎：火之神神樂・圓舞
-              p.vx = p.facing * 18;
-              projectiles.push({
-                ownerId: p.id, team: p.team, kind: 'hinokami',
-                x: p.x + (p.facing === 1 ? 0 : -100), y: p.y - 24,
-                vx: p.facing * 16, vy: 0, w: 140, h: 96, dmg: 32, life: 18,
-                color: '#ff6d00', pierce: true, hitIds: [],
-                knockX: p.facing * 18, knockY: -12, label: '火之神神樂!'
-              });
-            }
+  if (action === 'ult' && f.cd.ult <= 0 && f.sp >= 100) {
+    f.sp = 0; f.cd.ult = 120; f.invuln = 25; f.state = 'attack'; f.animTimer = 25;
+    addEvent('ult', { x: f.x, y: f.y, name: CHARS[f.charId].ultName, color: CHARS[f.charId].color });
+    if (f.charId === 'miku') {
+      for (let i = 0; i < 12; i++) {
+        projectiles.push({ x: 80 + i * 95, y: 20, vx: (Math.random() - 0.5) * 3, vy: 8 + Math.random() * 4, r: 15, dmg: 12, ownerId: f.id, color: '#39c5bb', life: 80, pierce: false });
+      }
+    } else if (f.charId === 'yumeko') {
+      for (let i = 0; i < 8; i++) {
+        projectiles.push({ x: 100 + Math.random() * 1000, y: 0, vx: 0, vy: 11, r: 22, dmg: 16, ownerId: f.id, color: '#ff2a5f', life: 70, pierce: true });
+      }
+    } else if (f.charId === 'remilia') {
+      for (const other of fighters.values()) {
+        if (other.id !== f.id && other.state !== 'ko') {
+          if (applyDamage(f, other, 24, Math.sign(other.x - f.x) * 10, -10, true)) {
+            f.hp = Math.min(f.maxHp, f.hp + 15);
           }
         }
       }
-
-      p.prevUp = p.inputs.up;
-
-      // 物理更新
-      if (p.dashTimer === 0) p.vy += GRAVITY;
-      p.x += p.vx;
-      p.y += p.vy;
-
-      if (p.x < 10) p.x = 10;
-      if (p.x > WIDTH - PLAYER_W - 10) p.x = WIDTH - PLAYER_W - 10;
-      if (p.y >= GROUND_Y - PLAYER_H) {
-        p.y = GROUND_Y - PLAYER_H;
-        p.vy = 0;
+    } else if (f.charId === 'sans') {
+      for (let i = 0; i < 3; i++) {
+        projectiles.push({ x: f.x + f.facing * 40, y: f.y - 30 + i * 45, vx: f.facing * 24, vy: 0, r: 22, dmg: 18, ownerId: f.id, color: '#72efdd', life: 50, pierce: true });
       }
-      if (p.y < 10) { p.y = 10; p.vy = 0; }
-    }
-
-    // 更新飛行道具與技能判定
-    for (let i = projectiles.length - 1; i >= 0; i--) {
-      const pr = projectiles[i];
-      pr.life--;
-      if (pr.gravity) pr.vy += pr.gravity;
-      pr.x += pr.vx;
-      pr.y += pr.vy;
-
-      if (pr.gravity && pr.y + pr.h >= GROUND_Y) {
-        pr.y = GROUND_Y - pr.h;
-        pr.vy = -Math.abs(pr.vy) * 0.65; // 骰子彈跳
-      }
-
-      let consumed = false;
-      const owner = players[pr.ownerId];
-
-      for (const t of activePlayers) {
-        if (t.team === pr.team || t.hp <= 0) continue;
-        if (pr.pierce && pr.hitIds.includes(t.id)) continue;
-
-        if (pr.x < t.x + PLAYER_W && pr.x + pr.w > t.x &&
-            pr.y < t.y + PLAYER_H && pr.y + pr.h > t.y) {
-          applyDamage(owner, t, pr.dmg, pr.knockX, pr.knockY, pr.label || '');
-          if (pr.pierce) {
-            pr.hitIds.push(t.id);
-          } else {
-            consumed = true;
-            break;
-          }
+    } else {
+      for (const other of fighters.values()) {
+        if (other.id !== f.id && other.state !== 'ko') {
+          applyDamage(f, other, 28, f.facing * 14, -12, true);
         }
-      }
-
-      if (consumed || pr.life <= 0 || pr.x < -200 || pr.x > WIDTH + 200) {
-        projectiles.splice(i, 1);
-      }
-    }
-
-    // 勝負判定（至少兩隊都有人時才判勝負，單人練習模式可自由打空氣或假人）
-    const leftTeam = activePlayers.filter(p => p.team === 'left');
-    const rightTeam = activePlayers.filter(p => p.team === 'right');
-
-    if (leftTeam.length > 0 && rightTeam.length > 0) {
-      const leftAlive = leftTeam.some(p => p.hp > 0);
-      const rightAlive = rightTeam.some(p => p.hp > 0);
-
-      if (!leftAlive && !rightAlive) {
-        winnerTeam = 'draw';
-        gameState = 'ROUND_OVER';
-      } else if (!leftAlive) {
-        winnerTeam = 'right';
-        gameState = 'ROUND_OVER';
-      } else if (!rightAlive) {
-        winnerTeam = 'left';
-        gameState = 'ROUND_OVER';
-      } else if (roundTimer <= 0) {
-        const leftPct = leftTeam.reduce((s, p) => s + p.hp / p.maxHp, 0) / leftTeam.length;
-        const rightPct = rightTeam.reduce((s, p) => s + p.hp / p.maxHp, 0) / rightTeam.length;
-        winnerTeam = leftPct > rightPct ? 'left' : (rightPct > leftPct ? 'right' : 'draw');
-        gameState = 'ROUND_OVER';
       }
     }
   }
+}
 
-  // 廣播精簡狀態封包
-  const statePacket = {
+function meleeHit(f, range, dmg, kbX, kbY, guardBreak, label) {
+  let hitAny = false;
+  const hitX = f.facing > 0 ? f.x + f.w : f.x - range;
+  addEvent('slash', { x: f.facing > 0 ? f.x + f.w : f.x, y: f.y + f.h / 2, dir: f.facing, range, color: CHARS[f.charId].color });
+  for (const other of fighters.values()) {
+    if (other.id === f.id || other.state === 'ko') continue;
+    const overlapX = hitX < other.x + other.w && hitX + range > other.x;
+    const overlapY = f.y - 15 < other.y + other.h && f.y + f.h + 15 > other.y;
+    if (overlapX && overlapY) {
+      if (applyDamage(f, other, dmg, kbX, kbY, guardBreak)) hitAny = true;
+    }
+  }
+  return hitAny;
+}
+
+// AI 決策系統
+function updateAI(f) {
+  if (f.state === 'ko' || f.hitstun > 0) return;
+  f.input = { left: false, right: false, jump: false, block: false };
+
+  // 1. 躲避台灣馬路車輛或危險
+  for (const hz of hazards) {
+    if ((hz.type === 'scooter' || hz.type === 'truck') && Math.abs(hz.x - f.x) < 170 && f.y > GROUND_Y - 120) {
+      f.input.jump = true;
+    }
+  }
+
+  // 2. 找最近活著的敵人
+  let target = null, bestDist = 9999;
+  for (const other of fighters.values()) {
+    if (other.id === f.id || other.state === 'ko') continue;
+    const d = Math.hypot(other.x - f.x, other.y - f.y);
+    if (d < bestDist) { bestDist = d; target = other; }
+  }
+  if (!target) return;
+
+  const dx = target.x - f.x;
+  const dy = target.y - f.y;
+  f.facing = dx >= 0 ? 1 : -1;
+
+  // 滿氣直接放必殺
+  if (f.sp >= 100 && bestDist < 500 && Math.random() < 0.08) {
+    performAction(f, 'ult');
+    return;
+  }
+
+  // 對手在攻擊時嘗試彈反或閃避
+  if (target.state === 'attack' && bestDist < 120 && Math.random() < 0.25) {
+    if (Math.random() < 0.5) {
+      f.input.block = true;
+      f.blockStartTick = tick;
+    } else {
+      performAction(f, 'dodge');
+    }
+    return;
+  }
+
+  // 移動追蹤
+  if (Math.abs(dx) > 70) {
+    if (dx > 0) f.input.right = true; else f.input.left = true;
+  }
+  if (dy < -80 && f.onGround && Math.random() < 0.08) f.input.jump = true;
+
+  // 連招與技能
+  if (bestDist < 85) {
+    if (Math.random() < 0.22) performAction(f, 'light');
+    else if (Math.random() < 0.05) performAction(f, 'heavy');
+    else if (Math.random() < 0.04) performAction(f, 's2');
+  } else if (bestDist < 380 && Math.abs(dy) < 60) {
+    if (Math.random() < 0.03) performAction(f, 's1');
+    else if (Math.random() < 0.02) performAction(f, 's2');
+  }
+}
+
+// 地圖事件與道具系統
+function updateMapEvents() {
+  // 隨機道具空投
+  if (tick % (currentMap === 'nightmarket' ? 180 : 270) === 0 && items.length < 3) {
+    spawnRandomItem();
+  }
+
+  if (currentMap === 'taiwan') {
+    trafficTimer++;
+    if (trafficTimer > 240) {
+      trafficTimer = 0;
+      trafficLight = trafficLight === 'green' ? 'yellow' : trafficLight === 'yellow' ? 'red' : 'green';
+    }
+    const spawnRate = suddenDeath ? 75 : (trafficLight === 'green' ? 110 : 220);
+    if (tick % spawnRate === 0) {
+      const fromLeft = Math.random() < 0.5;
+      const isTruck = Math.random() < 0.3;
+      const y = GROUND_Y - (isTruck ? 90 : 48);
+      hazards.push({
+        type: isTruck ? 'truck' : 'scooter',
+        x: fromLeft ? -220 : W + 220,
+        y, w: isTruck ? 180 : 76, h: isTruck ? 90 : 48,
+        vx: (fromLeft ? 1 : -1) * (isTruck ? 13 : 17),
+        warn: 35, // 預警幀數
+        fromLeft
+      });
+    }
+    // 人孔蓋噴水
+    if (tick % 210 === 0) {
+      hazards.push({ type: 'manhole', x: 180 + Math.random() * 840, y: GROUND_Y - 10, w: 60, h: 160, warn: 40, life: 45 });
+    }
+  } else if (currentMap === 'nightmarket') {
+    if (tick % 220 === 0) {
+      hazards.push({ type: 'stinkyTofu', x: 150 + Math.random() * 900, y: GROUND_Y - 70, w: 120, h: 70, warn: 0, life: 150 });
+    }
+  }
+
+  // 更新危險物
+  for (let i = hazards.length - 1; i >= 0; i--) {
+    const hz = hazards[i];
+    if (hz.warn > 0) { hz.warn--; continue; }
+
+    if (hz.type === 'scooter' || hz.type === 'truck') {
+      hz.x += hz.vx;
+      for (const f of fighters.values()) {
+        if (f.state !== 'ko' && rectHit(hz, f)) {
+          applyDamage(null, f, hz.type === 'truck' ? 22 : 12, hz.vx * 1.1, -13, true);
+          addEvent('text', { x: f.x, y: f.y - 30, text: hz.type === 'truck' ? '撞飛!' : '三寶突襲!', color: '#ffbe0b' });
+        }
+      }
+      if (hz.x < -300 || hz.x > W + 300) hazards.splice(i, 1);
+    } else if (hz.type === 'manhole') {
+      hz.life--;
+      for (const f of fighters.values()) {
+        if (f.state !== 'ko' && f.x + f.w > hz.x && f.x < hz.x + hz.w && f.y + f.h > GROUND_Y - 150) {
+          f.vy = -19;
+        }
+      }
+      if (hz.life <= 0) hazards.splice(i, 1);
+    } else if (hz.type === 'stinkyTofu') {
+      hz.life--;
+      for (const f of fighters.values()) {
+        if (f.state !== 'ko' && rectHit(hz, f)) {
+          f.buffs.slow = 20;
+          if (tick % 20 === 0) f.hp = Math.max(1, f.hp - 2);
+        }
+      }
+      if (hz.life <= 0) hazards.splice(i, 1);
+    }
+  }
+}
+
+function spawnRandomItem() {
+  const pool = [
+    { type: 'chicken', label: '🍗 雞排' },
+    { type: 'drink', label: '🧋 珍奶' },
+    { type: 'star', label: '⭐ 無敵星' },
+    { type: 'banana', label: '🍌 香蕉皮' }
+  ];
+  const pick = pool[Math.floor(Math.random() * pool.length)];
+  items.push({ ...pick, x: 150 + Math.random() * 900, y: 60, vy: 0, w: 32, h: 32, life: 450 });
+}
+
+function rectHit(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+// 主迴圈 30Hz
+setInterval(() => {
+  tick++;
+  tickEvents = [];
+  const map = MAPS[currentMap];
+
+  if (gameState === 'playing') {
+    if (matchTimer > 0) {
+      matchTimer--;
+      if (matchTimer === 0) {
+        suddenDeath = true;
+        addEvent('text', { x: W / 2 - 80, y: 180, text: '🔥 驟死戰！傷害 2 倍！', color: '#ff006e' });
+      }
+    }
+
+    updateMapEvents();
+
+    // 更新角色
+    let alive = [];
+    for (const f of fighters.values()) {
+      for (const k in f.cd) if (f.cd[k] > 0) f.cd[k]--;
+      if (f.invuln > 0) f.invuln--;
+      if (f.comboWindow > 0) f.comboWindow--;
+      if (f.comboDisplayTimer > 0) { f.comboDisplayTimer--; if (f.comboDisplayTimer === 0) f.comboCount = 0; }
+      if (f.buffs.star > 0) f.buffs.star--;
+      if (f.buffs.slow > 0) f.buffs.slow--;
+      if (f.state !== 'ko') {
+        alive.push(f);
+        f.sp = Math.min(100, f.sp + (f.hp <= f.maxHp * 0.3 ? 0.35 : 0.18));
+      }
+
+      if (f.isAI) updateAI(f);
+
+      if (f.hitstun > 0) {
+        f.hitstun--;
+        if (f.hitstun === 0 && f.state !== 'ko') f.state = 'idle';
+      } else if (f.state !== 'ko') {
+        if (f.animTimer > 0) {
+          f.animTimer--;
+          if (f.animTimer === 0) f.state = 'idle';
+        }
+        if (f.state !== 'attack' && f.state !== 'dodge') {
+          if (f.input.block) {
+            if (f.state !== 'block') f.blockStartTick = tick;
+            f.state = 'block';
+            f.vx *= 0.6;
+          } else {
+            if (f.state === 'block') f.state = 'idle';
+            const spd = CHARS[f.charId].speed * (f.buffs.star > 0 ? 1.35 : 1) * (f.buffs.slow > 0 ? 0.55 : 1);
+            if (f.input.left) { f.vx = -spd; f.facing = -1; f.state = 'move'; }
+            else if (f.input.right) { f.vx = spd; f.facing = 1; f.state = 'move'; }
+            else { f.vx *= 0.72; if (Math.abs(f.vx) < 0.5) { f.vx = 0; f.state = 'idle'; } }
+            if (f.input.jump && f.onGround) { f.vy = CHARS[f.charId].jump; f.onGround = false; }
+          }
+        }
+      }
+
+      // 物理與平台碰撞
+      const prevBottom = f.y + f.h;
+      f.vy += map.gravity;
+      f.x += f.vx;
+      f.y += f.vy;
+      f.onGround = false;
+
+      if (f.y + f.h >= GROUND_Y) {
+        f.y = GROUND_Y - f.h; f.vy = 0; f.onGround = true;
+      } else if (f.vy >= 0) {
+        for (const p of map.platforms) {
+          if (f.x + f.w > p.x && f.x < p.x + p.w && prevBottom <= p.y + 8 && f.y + f.h >= p.y) {
+            f.y = p.y - f.h; f.vy = 0; f.onGround = true;
+          }
+        }
+      }
+      f.x = Math.max(10, Math.min(W - f.w - 10, f.x));
+
+      // 異次元傳送門
+      if (map.portals && f.cd.portal <= 0) {
+        for (const pt of map.portals) {
+          if (Math.hypot(f.x + f.w / 2 - pt.x, f.y + f.h / 2 - pt.y) < 38) {
+            f.x = pt.toX; f.y = pt.toY; f.cd.portal = 45;
+            addEvent('text', { x: f.x, y: f.y, text: '空間傳送!', color: '#c77dff' });
+          }
+        }
+      }
+    }
+
+    // 更新道具
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      it.vy += 0.5; it.y = Math.min(GROUND_Y - it.h, it.y + it.vy);
+      it.life--;
+      let picked = false;
+      for (const f of fighters.values()) {
+        if (f.state !== 'ko' && rectHit(it, f)) {
+          picked = true;
+          if (it.type === 'chicken') { f.hp = Math.min(f.maxHp, f.hp + 25); addEvent('text', { x: f.x, y: f.y - 20, text: '🍗 +25 HP', color: '#80ed99' }); }
+          else if (it.type === 'drink') { f.sp = 100; addEvent('text', { x: f.x, y: f.y - 20, text: '🧋 滿氣!', color: '#ffd166' }); }
+          else if (it.type === 'star') { f.buffs.star = 150; addEvent('text', { x: f.x, y: f.y - 20, text: '⭐ 無敵霸體!', color: '#ffe066' }); }
+          else if (it.type === 'banana') { f.hitstun = 35; f.state = 'hitstun'; f.vy = -10; addEvent('text', { x: f.x, y: f.y - 20, text: '🍌 滑倒!', color: '#ffbe0b' }); }
+          break;
+        }
+      }
+      if (picked || it.life <= 0) items.splice(i, 1);
+    }
+
+    // 更新飛行道具
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      p.x += p.vx; p.y += p.vy; p.life--;
+      let remove = p.life <= 0 || p.x < -50 || p.x > W + 50 || p.y > H + 50;
+      const owner = fighters.get(p.ownerId);
+      for (const f of fighters.values()) {
+        if (f.id === p.ownerId || f.state === 'ko') continue;
+        if (p.x + p.r > f.x && p.x - p.r < f.x + f.w && p.y + p.r > f.y && p.y - p.r < f.y + f.h) {
+          applyDamage(owner, f, p.dmg, Math.sign(p.vx || 1) * 7, -5, false);
+          if (!p.pierce) { remove = true; break; }
+        }
+      }
+      if (remove) projectiles.splice(i, 1);
+    }
+
+    // 勝負判定 (至少2人參戰時)
+    if (fighters.size >= 2 && alive.length <= 1) {
+      gameState = 'ended';
+      winnerText = alive.length === 1 ? `🏆 勝者：${alive[0].name}` : '🤝 平手！';
+    }
+  }
+
+  // 廣播狀態
+  let spectators = 0;
+  for (const c of clients.values()) if (c.role === 'spectator') spectators++;
+
+  const payload = JSON.stringify({
     type: 'state',
-    gameState,
-    pausedBy,
-    roundTimer,
-    winnerTeam,
-    players,
-    projectiles,
-    effects
-  };
-  broadcast(statePacket);
+    gameState, currentMap, trafficLight, suddenDeath, winnerText,
+    timer: Math.ceil(matchTimer / TICK_RATE),
+    spectators,
+    fighters: [...fighters.values()].map(f => ({
+      id: f.id, name: f.name, charId: f.charId, isAI: f.isAI,
+      x: Math.round(f.x), y: Math.round(f.y), w: f.w, h: f.h, facing: f.facing,
+      hp: f.hp, maxHp: f.maxHp, sp: Math.round(f.sp),
+      state: f.state, comboStep: f.comboStep, comboCount: f.comboCount,
+      invuln: f.invuln > 0, star: f.buffs.star > 0, awakened: f.hp <= f.maxHp * 0.3 && f.hp > 0
+    })),
+    projectiles: projectiles.map(p => ({ x: Math.round(p.x), y: Math.round(p.y), r: p.r, color: p.color })),
+    hazards: hazards.map(h => ({ type: h.type, x: Math.round(h.x), y: Math.round(h.y), w: h.w, h: h.h, warn: h.warn, fromLeft: h.fromLeft })),
+    items: items.map(it => ({ x: Math.round(it.x), y: Math.round(it.y), label: it.label })),
+    events: tickEvents
+  });
+
+  for (const ws of clients.keys()) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+  }
 }, 1000 / TICK_RATE);
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`2D Fighting Server running on port ${PORT}`);
+function broadcast(obj) {
+  const s = JSON.stringify(obj);
+  for (const ws of clients.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(s);
+}
+
+wss.on('connection', (ws) => {
+  const clientId = `P${nextId++}`;
+  const client = { id: clientId, baseName: `玩家${nextId - 1}`, role: 'spectator', fighterId: null, lastCheer: 0 };
+  clients.set(ws, client);
+
+  // 如果場上還有空位，預設加入參戰
+  if (fighters.size < MAX_FIGHTERS) {
+    const f = createFighter({ id: clientId, baseName: client.baseName, charId: 'miku', isAI: false, ownerWs: ws });
+    fighters.set(clientId, f);
+    client.role = 'fighter';
+    client.fighterId = clientId;
+  }
+
+  ws.send(JSON.stringify({ type: 'init', id: clientId, role: client.role, chars: CHARS, maps: MAPS }));
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    const f = client.fighterId ? fighters.get(client.fighterId) : null;
+
+    switch (msg.type) {
+      case 'input':
+        if (f && !f.isAI) f.input = msg.input;
+        break;
+      case 'action':
+        if (f && !f.isAI) performAction(f, msg.action);
+        break;
+      case 'setProfile':
+        if (msg.name) client.baseName = String(msg.name).slice(0, 12);
+        if (f) {
+          f.baseName = client.baseName;
+          f.name = f.isAI ? `[AI] ${f.baseName}` : f.baseName;
+          if (msg.charId && CHARS[msg.charId]) {
+            f.charId = msg.charId;
+            f.maxHp = CHARS[msg.charId].maxHp;
+            f.hp = Math.min(f.hp, f.maxHp);
+          }
+        }
+        break;
+      case 'toggleAI': {
+        const target = msg.targetId ? fighters.get(msg.targetId) : f;
+        if (target) {
+          target.isAI = !target.isAI;
+          target.name = target.isAI ? `[AI] ${target.baseName}` : target.baseName;
+          target.input = { left: false, right: false, jump: false, block: false };
+        }
+        break;
+      }
+      case 'addAI': {
+        if (fighters.size >= MAX_FIGHTERS) return;
+        const keys = Object.keys(CHARS);
+        const charId = msg.charId && CHARS[msg.charId] ? msg.charId : keys[Math.floor(Math.random() * keys.length)];
+        const aiId = `AI_${nextId++}`;
+        fighters.set(aiId, createFighter({ id: aiId, baseName: CHARS[charId].name, charId, isAI: true }));
+        break;
+      }
+      case 'removeAI': {
+        for (const [id, ft] of fighters.entries()) {
+          if (id.startsWith('AI_')) { fighters.delete(id); break; }
+        }
+        break;
+      }
+      case 'switchRole':
+        if (msg.role === 'spectator' && f) {
+          fighters.delete(client.fighterId);
+          client.fighterId = null;
+          client.role = 'spectator';
+        } else if (msg.role === 'fighter' && !f && fighters.size < MAX_FIGHTERS) {
+          const nf = createFighter({ id: client.id, baseName: client.baseName, charId: msg.charId || 'miku', isAI: false, ownerWs: ws });
+          fighters.set(client.id, nf);
+          client.fighterId = client.id;
+          client.role = 'fighter';
+        }
+        ws.send(JSON.stringify({ type: 'roleUpdated', role: client.role }));
+        break;
+      case 'setMap':
+        if (MAPS[msg.mapId]) currentMap = msg.mapId;
+        break;
+      case 'control':
+        if (msg.cmd === 'start') {
+          if (gameState === 'paused') gameState = 'playing';
+          else resetMatch(true);
+        } else if (msg.cmd === 'pause') {
+          if (gameState === 'playing') gameState = 'paused';
+          else if (gameState === 'paused') gameState = 'playing';
+        } else if (msg.cmd === 'reset') {
+          resetMatch(false);
+        }
+        break;
+      case 'danmaku':
+        if (msg.text) {
+          broadcast({ type: 'danmaku', text: `${client.baseName}: ${String(msg.text).slice(0, 40)}` });
+        }
+        break;
+      case 'cheer':
+        if (Date.now() - client.lastCheer > 5000 && gameState === 'playing') {
+          client.lastCheer = Date.now();
+          spawnRandomItem();
+          broadcast({ type: 'danmaku', text: `🎉 ${client.baseName} 應援空投了補給品！`, color: '#ffd166' });
+        }
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    if (client.fighterId) fighters.delete(client.fighterId);
+    clients.delete(ws);
+  });
 });
+
+server.listen(PORT, () => console.log(`Simple Fighter v2 running on port ${PORT}`));
